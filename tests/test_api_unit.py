@@ -133,6 +133,13 @@ class TestHealthAPI(unittest.TestCase):
         self.assertEqual(self.api.get_books_health.allowed_methods, ["GET"])
         self.assert_error("invalid_argument", company="")
 
+    def test_omitted_company_returns_structured_validation_error(self):
+        with self.assertRaises(ValidationError):
+            self.api.get_books_health()
+        self.assertEqual(self.frappe.response["error_code"], "invalid_argument")
+        self.frappe.get_all.assert_not_called()
+        self.scan.assert_not_called()
+
     def test_guest_cannot_scan_or_enumerate_companies(self):
         self.frappe.session.user = "Guest"
         self.assert_error("forbidden", PermissionError)
