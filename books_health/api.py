@@ -209,7 +209,7 @@ def integer_argument(value, name, minimum, maximum):
 
 
 @frappe.whitelist(methods=["GET"])
-def get_books_health(company, include_info=False, limit=50, offset=0):
+def get_books_health(company=None, include_info=False, limit=50, offset=0):
     """Return bounded structured findings as the authenticated ERP user."""
     if not isinstance(company, str) or not company.strip():
         fail("invalid_argument", "company must be a nonempty Company name.")
