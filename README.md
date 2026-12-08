@@ -40,11 +40,135 @@ bench --site <site> migrate   # syncs the report definition
 
 ## Tests
 
+Run the standalone API contract tests without a Frappe site:
+
 ```bash
-bench --site <site> run-tests --app books_health
+python3 -m unittest discover -s tests -p 'test_api_unit.py' -v
 ```
 
-The tests run every check against the site's own data and validate what comes back, so run them against a copy of production (see the erp-local setup), not an empty site.
+Run the database-backed API suite on a disposable ERPNext site with one USD
+company, a standard chart of accounts, ERPNext setup masters, and
+`referral_fee` installed:
+
+```bash
+bench --site <test-site> set-config allow_tests 1 --parse
+bench --site <test-site> set-config books_health_synthetic_tests 1 --parse
+bench --site <test-site> run-tests --skip-before-tests --skip-test-records --module books_health.tests.test_api_synthetic
+```
+
+Skip the generic ERPNext fixture setup because it creates extra companies.
+The suite creates its own accounting fixtures and rolls them back after each
+test. Check the test summary for zero failures and skips.
+
+The existing report and digest tests can be run against a disposable copy of
+the site's data with `bench --site <test-site> run-tests --app books_health`.
+
+## Integration API (v1)
+
+`GET /api/method/books_health.api.get_books_health` accepts:
+
+| Parameter | Meaning |
+|---|---|
+| `company` | Required exact Company name. |
+| `include_info` | Optional boolean (`true`, `false`, `1`, `0`); defaults to false. |
+| `limit` | Page size, 1–200; defaults to 50. |
+| `offset` | Offset, 0–100000; defaults to 0. |
+
+The result is in Frappe's normal `message` envelope:
+
+```json
+{
+  "message": {
+    "api_version": 1,
+    "company": "Example Company",
+    "currency": "USD",
+    "generated_at": "2026-11-13T07:00:00+00:00",
+    "status": "complete",
+    "failed_checks": [],
+    "findings": [
+      {
+        "check_id": "overdue_invoices",
+        "severity": "review",
+        "doctype": "Sales Invoice",
+        "name": "EXAMPLE-INVOICE",
+        "party": "Example Customer",
+        "amount": 100,
+        "currency": "USD",
+        "detail": "Human-readable explanation.",
+        "error_code": null
+      }
+    ],
+    "total": 1,
+    "limit": 50,
+    "offset": 0,
+    "has_more": false
+  }
+}
+```
+
+`generated_at` is a timezone-aware UTC timestamp. The stable severity values are
+`action`, `review` and `info`. Check IDs are `unapplied_payments`,
+`negative_cash_and_bank`, `payments_without_bank_lines`, `unbilled_hours`,
+`hours_without_timesheets`, `referral_fees`, `stale_drafts`, `bank_backlog`,
+`overdue_invoices` and `thin_margins`. Display text is for people; clients should
+use these identifiers for control flow.
+
+If a check fails, the response has `status: "partial_failure"`, lists its ID in
+`failed_checks`, and includes an action finding with `error_code: "check_failed"`.
+This status covers the entire scan, including findings outside the current
+page. Private failure details are not returned to the caller. The GET endpoint
+does not write Error Logs; run the ERP report to record diagnostics when a
+check fails. A partial failure must not be displayed as an all-clear result.
+Every request recomputes the checks; pagination bounds the response size rather
+than freezing a snapshot. Refresh the list when the books change.
+
+### Authorization and supported scope
+
+Use Frappe token or OAuth authentication. Authorization is always that of the
+authenticated ERP user; there is no `actor`, user-email override or impersonation
+parameter. Discord role claims alone do not grant ERP access.
+
+The endpoint requires an Accounts User, Accounts Manager or System Manager role
+and unrestricted read access to all source documents, including their linked
+parties, projects, ledger entries and deleted-document history. The standard
+Accounts Manager role alone may lack access to Deleted Document; this API
+deliberately rejects that account until its source access is authorized. A primary
+finding can describe other documents or party-wide totals, so checking only its
+primary document would disclose data to restricted readers. The API checks
+source DocType permissions and permission-filtered source counts before it
+runs any checks. Because those counts do not evaluate per-record permission
+hooks, the API rejects configured `has_permission` hooks on any source DocType
+or on `*`. Custom hooks must be supported through explicit per-record
+authorization before that configuration can use the whole-ledger API.
+
+The API also requires read access to **every persisted source field**, including
+child-table fields and their parent table's permission level. This conservative
+rule covers fields used in filters, SQL aggregates and explanatory text as well
+as the primary amount. It may reject an account whose hidden fields are not
+currently used by a check. Administrator retains Frappe's field-access bypass;
+custom permission-hook configurations are rejected for every user.
+Users with limited document or field access are rejected in full;
+results are never silently filtered into an incomplete health report.
+
+The checks currently aggregate the whole site and format dollars. The API
+therefore supports only a single Company with USD as its default currency,
+and rejects foreign-currency source records. Multi-company and multicurrency
+sites need scoped checks and currency-aware calculations before this API can
+serve them. This restriction is enforced rather than relying on installation
+conventions.
+
+For an integration, provision a dedicated non-admin account with the required
+read access and verify a token-authenticated GET on a non-production site before
+enabling the consumer. Check the site's field permission levels as well as its
+DocType permissions. For example, the synthetic ERPNext v15 site required
+level 1 read access on Purchase Invoice for `ignore_pricing_rule`. Expect HTTP
+200 with a v1 `message` and check its `status` for partial failures. A permission
+or unsupported-scope error means the site or account needs review before the
+consumer can use the endpoint.
+
+Validation/authorization failures use Frappe's normal HTTP error response plus
+a top-level `error_code`: `invalid_argument`, `forbidden` or `unsupported_scope`.
+No database changes, Error Logs or outbound email occur when reading the API.
 
 ## License
 
