@@ -72,7 +72,7 @@ the site's data with `bench --site <test-site> run-tests --app books_health`.
 | `company` | Required exact Company name. |
 | `include_info` | Optional boolean (`true`, `false`, `1`, `0`); defaults to false. |
 | `limit` | Page size, 1–200; defaults to 50. |
-| `offset` | Offset, 0–100000; defaults to 0. |
+| `offset` | Nonnegative row offset; defaults to 0. |
 
 The result is in Frappe's normal `message` envelope:
 
@@ -87,6 +87,7 @@ The result is in Frappe's normal `message` envelope:
     "failed_checks": [],
     "findings": [
       {
+        "finding_id": "a1e0a01c273e8e2a7366a069109eb6ba549f65cf1cc2b1b8adb94643d20cd942",
         "check_id": "overdue_invoices",
         "severity": "review",
         "doctype": "Sales Invoice",
@@ -113,6 +114,11 @@ The result is in Frappe's normal `message` envelope:
 `overdue_invoices` and `thin_margins`. Display text is for people; clients should
 use these identifiers for control flow.
 
+Use the opaque `finding_id` to track an individual finding across pages and
+scans. It identifies the company, check, and underlying source, including the
+project for unbilled time or the referrer record for referral fees. Changes to
+display text, severity, or amounts leave the ID intact.
+
 If a check fails, the response has `status: "partial_failure"`, lists its ID in
 `failed_checks`, and includes an action finding with `error_code: "check_failed"`.
 This status covers the entire scan, including findings outside the current
@@ -136,10 +142,12 @@ deliberately rejects that account until its source access is authorized. A prima
 finding can describe other documents or party-wide totals, so checking only its
 primary document would disclose data to restricted readers. The API checks
 source DocType permissions and permission-filtered source counts before it
-runs any checks. Because those counts do not evaluate per-record permission
-hooks, the API rejects configured `has_permission` hooks on any source DocType
-or on `*`. Custom hooks must be supported through explicit per-record
-authorization before that configuration can use the whole-ledger API.
+runs any checks. For sources subject to Frappe User Permission rules, it also
+checks document reads, including linked child rows. Because list counts do not
+evaluate per-record permission hooks, the API rejects configured
+`has_permission` hooks on any source DocType or on `*`. Custom hooks must be
+supported through explicit per-record authorization before that configuration
+can use the whole-ledger API.
 
 The API also requires read access to **every persisted source field**, including
 child-table fields and their parent table's permission level. This conservative

@@ -5,8 +5,10 @@ scoped aggregates, the API fails closed for restricted readers or mixed scopes.
 """
 
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import re
+import sys
 
 import frappe
 
@@ -154,24 +156,33 @@ def authorized_scope(company=None):
     if sole.default_currency != "USD":
         fail("unsupported_scope", "Books Health API currently supports USD books only.")
 
+    # List permissions can miss User Permission restrictions on child links.
+    # Detect applicable rules directly, then ask Frappe to authorize each
+    # full document (including its child rows) for those source DocTypes.
+    permission_scopes = set()
+    if frappe.session.user != "Administrator":
+        permission_scopes = set(
+            frappe.get_all(
+                "User Permission",
+                filters={"user": frappe.session.user},
+                pluck="applicable_for",
+            )
+        )
+    has_global_rule = None in permission_scopes or "" in permission_scopes
+
     for doctype in SOURCE_DOCTYPES:
         if not frappe.has_permission(doctype, "read"):
-            fail(
-                "forbidden",
-                "Books Health requires unrestricted read access to its source records.",
-                permission=True,
-            )
+            deny_source_records()
         # get_list applies User Permissions, owner-only grants and document
         # shares. Count all sources, including records only used in aggregates.
         visible = frappe.get_list(
             doctype, fields=["count(name) as total"], order_by="", limit_page_length=1
         )
-        if not visible or visible[0].total != frappe.db.count(doctype):
-            fail(
-                "forbidden",
-                "Books Health requires unrestricted read access to its source records.",
-                permission=True,
-            )
+        total = frappe.db.count(doctype)
+        if not visible or visible[0].total != total:
+            deny_source_records()
+        if has_global_rule or doctype in permission_scopes:
+            require_document_reads(doctype, total)
 
     for doctype, fields in CURRENCY_FIELDS.items():
         meta = frappe.get_meta(doctype)
@@ -186,26 +197,57 @@ def authorized_scope(company=None):
     return {"company": sole.name, "currency": "USD"}
 
 
+def deny_source_records():
+    fail(
+        "forbidden",
+        "Books Health requires unrestricted read access to its source records.",
+        permission=True,
+    )
+
+
+def require_document_reads(doctype, total):
+    names = frappe.get_all(doctype, pluck="name")
+    if len(names) != total:
+        deny_source_records()
+    try:
+        if all(
+            frappe.has_permission(
+                doctype, "read", doc=name, ignore_share_permissions=True
+            )
+            for name in names
+        ):
+            return
+    except frappe.DoesNotExistError:
+        # A missing document cannot be authorized.
+        pass
+    deny_source_records()
+
+
 def integer_argument(value, name, minimum, maximum):
-    # HTTP query parameters arrive as strings; reject floats, booleans and
-    # scientific notation rather than silently rounding or coercing them.
+    # HTTP query parameters arrive as strings. Bound their length before int()
+    # and reject floats, booleans and scientific notation.
+    if (
+        isinstance(value, str)
+        and len(value) <= max(6, len(str(maximum)))
+        and re.fullmatch(r"[0-9]+", value)
+    ):
+        value = int(value)
     if (
         isinstance(value, bool)
-        or not isinstance(value, (str, int))
-        or len(str(value)) > 6
-        or not re.fullmatch(r"[0-9]+", str(value))
+        or not isinstance(value, int)
+        or not minimum <= value <= maximum
     ):
         fail(
             "invalid_argument",
             f"{name} must be an integer between {minimum} and {maximum}.",
         )
-    value = int(value)
-    if not minimum <= value <= maximum:
-        fail(
-            "invalid_argument",
-            f"{name} must be an integer between {minimum} and {maximum}.",
-        )
     return value
+
+
+def finding_id(company, row):
+    identity = row.get("identity") or (row.doctype, row.name)
+    key = json.dumps((company, row.check_id, identity), separators=(",", ":"))
+    return sha256(key.encode()).hexdigest()
 
 
 @frappe.whitelist(methods=["GET"])
@@ -226,7 +268,7 @@ def get_books_health(company=None, include_info=False, limit=50, offset=0):
         fail("invalid_argument", "include_info must be a boolean.")
     include_info = include_info in (True, 1, "1", "true")
     limit = integer_argument(limit, "limit", 1, 200)
-    offset = integer_argument(offset, "offset", 0, 100000)
+    offset = integer_argument(offset, "offset", 0, sys.maxsize)
     scope = authorized_scope(company)
     findings = checks.run_all(include_info=include_info, log_errors=False)
     # A deterministic secondary sort makes pages reproducible when severity
@@ -234,6 +276,7 @@ def get_books_health(company=None, include_info=False, limit=50, offset=0):
     failed_checks = sorted({row.check_id for row in findings if row.get("error_code")})
     rows = [
         {
+            "finding_id": finding_id(scope["company"], row),
             "check_id": row.check_id,
             "severity": row.severity_code,
             "doctype": row.doctype,
@@ -253,7 +296,7 @@ def get_books_health(company=None, include_info=False, limit=50, offset=0):
             row["check_id"],
             row["doctype"] or "",
             row["name"] or "",
-            json.dumps(row, sort_keys=True, default=str),
+            row["finding_id"],
         )
     )
     return {
