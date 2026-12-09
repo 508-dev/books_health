@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,19 +34,33 @@ class PermissionError(Exception):
     pass
 
 
+class DoesNotExistError(Exception):
+    pass
+
+
 class TestHealthAPI(unittest.TestCase):
     def setUp(self):
         frappe = ModuleType("frappe")
         frappe._dict = Row
         frappe.ValidationError = ValidationError
         frappe.PermissionError = PermissionError
+        frappe.DoesNotExistError = DoesNotExistError
         frappe.response = {}
         frappe.session = SimpleNamespace(user="accountant@example.test")
         frappe.conf = Row()
         frappe.get_roles = MagicMock(return_value=["Accounts Manager"])
         frappe.has_permission = MagicMock(return_value=True)
+        self.permission_scopes = []
+
+        def get_all(doctype, **kwargs):
+            if doctype == "User Permission":
+                return self.permission_scopes
+            if kwargs.get("pluck") == "name":
+                return [f"{doctype}-1", f"{doctype}-2"]
+            return DEFAULT
+
         frappe.get_all = MagicMock(
-            return_value=[Row(name="Co", default_currency="USD")]
+            side_effect=get_all, return_value=[Row(name="Co", default_currency="USD")]
         )
         frappe.get_list = MagicMock(return_value=[Row(total=2)])
         self.metadata = {}
@@ -190,6 +204,29 @@ class TestHealthAPI(unittest.TestCase):
         self.assertIn("Deleted Document", checked)
         self.assertIn("Payment Ledger Entry", checked)
 
+    def test_scoped_timesheet_document_denial_overrides_a_matching_list_count(self):
+        self.permission_scopes = ["Timesheet"]
+        self.frappe.has_permission.side_effect = (
+            lambda _doctype, _permission, *, doc=None, **_: doc != "Timesheet-2"
+        )
+
+        self.assert_error("forbidden", PermissionError)
+
+        self.frappe.has_permission.assert_any_call(
+            "Timesheet", "read", doc="Timesheet-2", ignore_share_permissions=True
+        )
+
+    def test_scoped_timesheet_with_missing_source_record_fails_closed(self):
+        self.permission_scopes = ["Timesheet"]
+
+        def check_permission(doctype, permission, *, doc=None, **kwargs):
+            if doc == "Timesheet-2":
+                raise DoesNotExistError
+            return True
+
+        self.frappe.has_permission.side_effect = check_permission
+        self.assert_error("forbidden", PermissionError)
+
     def test_source_record_hooks_cannot_be_bypassed_by_equal_counts(self):
         self.frappe.get_hooks.return_value = {"Sales Invoice": ["custom.permission"]}
         self.assert_error("forbidden", PermissionError)
@@ -241,7 +278,7 @@ class TestHealthAPI(unittest.TestCase):
             {"limit": "1.5"},
             {"offset": -1},
             {"offset": "1e2"},
-            {"offset": 100001},
+            {"offset": sys.maxsize + 1},
             {"offset": "9" * 10000},
         ):
             with self.subTest(
@@ -284,6 +321,69 @@ class TestHealthAPI(unittest.TestCase):
         self.assertEqual(result["findings"][0]["severity"], "review")
         self.assertEqual(result["findings"][0]["check_id"], "overdue_invoices")
 
+    def test_pagination_reaches_findings_beyond_the_old_offset_limit(self):
+        self.scan.return_value = [
+            Row(
+                check_id="overdue_invoices",
+                severity_code="review",
+                doctype="Sales Invoice",
+                name=f"INV-{i:06d}",
+            )
+            for i in range(100201)
+        ]
+
+        page = self.api.get_books_health("Co", limit=200, offset="100000")
+        self.assertEqual(len(page["findings"]), 200)
+        self.assertTrue(page["has_more"])
+
+        final = self.api.get_books_health("Co", limit=200, offset="100200")
+        self.assertEqual([row["name"] for row in final["findings"]], ["INV-100200"])
+        self.assertFalse(final["has_more"])
+
+    def test_unbilled_hours_ids_distinguish_projects_and_survive_changes(self):
+        self.scan_patch.stop()
+        rows = [
+            Row(
+                name="TS-1",
+                project=project,
+                customer="Client",
+                amount=100,
+                hours=2,
+                employee_name="Engineer",
+                first="2026-09-01",
+                last="2026-09-01",
+            )
+            for project in ("Project A", "Project B")
+        ]
+        with (
+            patch.object(self.checks, "CHECKS", [self.checks.unbilled_timesheets]),
+            patch.object(
+                self.checks,
+                "_timesheet_billed_projects",
+                return_value={"Project A", "Project B"},
+            ),
+            patch.object(
+                self.checks, "_invoices_with_unlinked_hours", return_value=[]
+            ) as invoices,
+        ):
+            self.frappe.db.sql = MagicMock(return_value=rows)
+            initial = self.api.get_books_health("Co")["findings"]
+            rows.reverse()
+            for row in rows:
+                row.update(amount=200, employee_name="Renamed Engineer")
+            invoices.return_value = [Row(name="INV-1", unlinked_hours=2)]
+            updated = self.api.get_books_health("Co")["findings"]
+
+        self.assertEqual(len(initial), 2)
+        self.assertEqual(len({row["finding_id"] for row in initial}), 2)
+        self.assertEqual(
+            [row["finding_id"] for row in initial],
+            [row["finding_id"] for row in updated],
+        )
+        self.assertEqual([row["severity"] for row in updated], ["review", "review"])
+        self.assertEqual([row["amount"] for row in updated], [200, 200])
+        self.assertTrue(all("Renamed Engineer" in row["detail"] for row in updated))
+
     def test_failure_outside_page_still_sets_partial_failure(self):
         self.scan.return_value = [
             Row(
@@ -315,9 +415,9 @@ class TestHealthAPI(unittest.TestCase):
             detail="Missing referral bill.",
         )
         self.scan.return_value = [
-            Row(**base, party="Referrer B", amount=20),
-            Row(**base, party="Referrer A", amount=10),
-            Row(**base, party="Referrer A", amount=10),
+            Row(**base, party="Referrer B", amount=20, identity=("INV-1", "REF-1")),
+            Row(**base, party="Referrer A", amount=10, identity=("INV-1", "REF-2")),
+            Row(**base, party="Referrer A", amount=10, identity=("INV-1", "REF-3")),
         ]
         whole = self.api.get_books_health("Co", limit=200)
         pages = [self.api.get_books_health("Co", limit=1, offset=i) for i in range(3)]
@@ -330,8 +430,9 @@ class TestHealthAPI(unittest.TestCase):
             Counter(identity(page["findings"][0]) for page in pages),
         )
         self.assertEqual(whole["total"], 3)
+        self.assertEqual(len({row["finding_id"] for row in whole["findings"]}), 3)
         self.assertEqual(
-            [page["findings"][0]["party"] for page in pages],
+            sorted(page["findings"][0]["party"] for page in pages),
             ["Referrer A", "Referrer A", "Referrer B"],
         )
 

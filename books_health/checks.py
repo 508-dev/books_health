@@ -27,10 +27,10 @@ def money(amount) -> str:
     return f"-${abs(amount):,.2f}" if amount < 0 else f"${amount:,.2f}"
 
 
-def finding(severity, check, doctype, name, detail, party=None, amount=None):
+def finding(severity, check, doctype, name, detail, party=None, amount=None, *, identity=None):
     return frappe._dict(
         severity=severity, severity_code=SEVERITY_CODES[severity], check=check,
-        doctype=doctype, name=name, party=party, amount=amount, detail=detail
+        doctype=doctype, name=name, party=party, amount=amount, detail=detail, identity=identity
     )
 
 
@@ -200,14 +200,14 @@ def unbilled_timesheets(min_age_days=35, billing_window_days=60):
                 REVIEW, "Unbilled hours", "Timesheet", row.name,
                 f"{what} They were probably billed without linking the timesheet on {names}: link them, or "
                 "confirm they were billed.",
-                row.customer, row.amount,
+                row.customer, row.amount, identity=(row.name, row.project),
             ))
         else:
             findings.append(finding(
                 ACTION, "Unbilled hours", "Timesheet", row.name,
                 f"{what} No invoice from that period bills unlinked hours that could cover them, so they look "
                 "unbilled. Invoice them, or mark the rows non-billable if they weren't meant to be charged.",
-                row.customer, row.amount,
+                row.customer, row.amount, identity=(row.name, row.project),
             ))
     return findings
 
@@ -288,7 +288,7 @@ def referral_fees(lookback_days=60):
     for si in invoices:
         referrers = frappe.get_all(
             "Project Referrer", filters={"parent": si.project, "parenttype": "Project"},
-            fields=["supplier", "percentage"],
+            fields=["name", "supplier", "percentage"],
         )
         actual = {
             row.supplier: row
@@ -304,12 +304,13 @@ def referral_fees(lookback_days=60):
                 continue
             expected = flt(flt(si.grand_total) * flt(ref.percentage) / 100, 2)
             bill = actual.get(ref.supplier)
+            identity = (si.name, ref.name)
             if bill and abs(flt(bill.grand_total) - expected) > 0.05:
                 findings.append(finding(
                     REVIEW, "Referral fees", "Purchase Invoice", bill.name,
                     f"Referral bill for {si.name} is {money(bill.grand_total)}, but {flt(ref.percentage):g}% of "
                     f"{money(si.grand_total)} is {money(expected)}.",
-                    ref.supplier, flt(bill.grand_total) - expected,
+                    ref.supplier, flt(bill.grand_total) - expected, identity=identity,
                 ))
             elif not bill and ref.supplier in waived:
                 deleted = waived[ref.supplier]
@@ -317,14 +318,14 @@ def referral_fees(lookback_days=60):
                     INFO, "Referral fees", "Sales Invoice", si.name,
                     f"{ref.supplier}'s referral bill ({money(expected)}) was deleted by {deleted.owner} on "
                     f"{getdate(deleted.creation)}; treated as waived.",
-                    ref.supplier, expected,
+                    ref.supplier, expected, identity=identity,
                 ))
             elif not bill:
                 findings.append(finding(
                     ACTION, "Referral fees", "Sales Invoice", si.name,
                     f"No referral bill for {ref.supplier}: {flt(ref.percentage):g}% of {money(si.grand_total)} "
                     f"= {money(expected)}. Create it, or delete the draft deliberately if the fee is waived.",
-                    ref.supplier, expected,
+                    ref.supplier, expected, identity=identity,
                 ))
     return findings
 

@@ -5,7 +5,7 @@ ordinary ERP documents, rolled back after each test. No customer export is used.
 """
 
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 import json
 import re
 import unittest
@@ -13,6 +13,7 @@ import uuid
 from unittest.mock import patch
 
 import frappe
+from frappe.permissions import add_permission
 from frappe.utils import add_days, get_datetime, getdate, today
 
 from books_health import api, checks
@@ -248,6 +249,7 @@ class TestSyntheticHealthAPI(unittest.TestCase):
             [(row["party"], row["amount"]) for row in duplicate_keys],
             [(suppliers[0], 1), (suppliers[1], 2)],
         )
+        self.assertEqual(len({row["finding_id"] for row in duplicate_keys}), 2)
         pages = [
             api.get_books_health(self.company.name, limit=1, offset=offset)["findings"][
                 0
@@ -363,6 +365,82 @@ class TestSyntheticHealthAPI(unittest.TestCase):
                     api.get_books_health(self.company.name)
                 scan.assert_not_called()
             self.assertEqual(frappe.response["error_code"], "forbidden")
+
+    def test_scoped_project_rule_denies_timesheet_with_a_restricted_child_link(self):
+        project_ids = [
+            frappe.get_doc(
+                {
+                    "doctype": "Project",
+                    "project_name": f"{self.marker} {label}",
+                    "company": self.company.name,
+                    "customer": self.customer.name,
+                }
+            )
+            .insert()
+            .name
+            for label in ("Allowed", "Restricted")
+        ]
+        start = datetime.combine(self.old_date, time(9))
+        timesheet = frappe.get_doc(
+            {
+                "doctype": "Timesheet",
+                "company": self.company.name,
+                "time_logs": [
+                    {
+                        "project": project_ids[1],
+                        "from_time": start,
+                        "to_time": start + timedelta(hours=1),
+                    }
+                ],
+            }
+        ).insert()
+        self.assertFalse(timesheet.parent_project)
+        frappe.db.set_single_value(
+            "System Settings", "apply_strict_user_permissions", 0
+        )
+        frappe.clear_cache(doctype="System Settings")
+
+        user = self.finance_user()
+        role = frappe.get_doc(
+            {"doctype": "Role", "role_name": f"{self.marker} Reader", "desk_access": 0}
+        ).insert()
+        for doctype in api.SOURCE_DOCTYPES:
+            add_permission(doctype, role.name)
+        for doctype in ("Purchase Invoice", "Timesheet"):
+            add_permission(doctype, role.name, permlevel=1)
+        user.add_roles(role.name)
+        frappe.clear_cache(user=user.name)
+
+        frappe.set_user(user.name)
+        self.assertEqual(api.get_books_health(self.company.name)["status"], "complete")
+        frappe.set_user("Administrator")
+        frappe.get_doc(
+            {
+                "doctype": "User Permission",
+                "user": user.name,
+                "allow": "Project",
+                "for_value": project_ids[0],
+                "apply_to_all_doctypes": 0,
+                "applicable_for": "Timesheet",
+            }
+        ).insert()
+        frappe.clear_cache(user=user.name)
+        frappe.set_user(user.name)
+
+        for doctype in ("Timesheet", "Project"):
+            visible = frappe.get_list(
+                doctype,
+                fields=["count(name) as total"],
+                order_by="",
+                limit_page_length=1,
+            )
+            self.assertEqual(visible[0].total, frappe.db.count(doctype))
+        self.assertFalse(frappe.has_permission("Timesheet", "read", doc=timesheet.name))
+        with patch.object(checks, "run_all") as scan:
+            with self.assertRaises(frappe.PermissionError):
+                api.get_books_health(self.company.name)
+            scan.assert_not_called()
+        self.assertEqual(frappe.response["error_code"], "forbidden")
 
     def finance_user(self):
         return frappe.get_doc(
