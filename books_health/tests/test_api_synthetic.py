@@ -380,20 +380,7 @@ class TestSyntheticHealthAPI(unittest.TestCase):
             .name
             for label in ("Allowed", "Restricted")
         ]
-        start = datetime.combine(self.old_date, time(9))
-        timesheet = frappe.get_doc(
-            {
-                "doctype": "Timesheet",
-                "company": self.company.name,
-                "time_logs": [
-                    {
-                        "project": project_ids[1],
-                        "from_time": start,
-                        "to_time": start + timedelta(hours=1),
-                    }
-                ],
-            }
-        ).insert()
+        timesheet = self.timesheet(project_ids[1], self.old_date)
         self.assertFalse(timesheet.parent_project)
         frappe.db.set_single_value(
             "System Settings", "apply_strict_user_permissions", 0
@@ -441,6 +428,78 @@ class TestSyntheticHealthAPI(unittest.TestCase):
                 api.get_books_health(self.company.name)
             scan.assert_not_called()
         self.assertEqual(frappe.response["error_code"], "forbidden")
+
+    def test_timesheet_permission_reads_parent_and_children_in_bulk(self):
+        project = frappe.get_doc(
+            {
+                "doctype": "Project",
+                "project_name": self.marker,
+                "company": self.company.name,
+                "customer": self.customer.name,
+            }
+        ).insert()
+        timesheets = [
+            self.timesheet(project.name, self.old_date + timedelta(days=i))
+            for i in range(5)
+        ]
+        user = self.finance_user()
+        role = frappe.get_doc(
+            {"doctype": "Role", "role_name": f"{self.marker} Reader", "desk_access": 0}
+        ).insert()
+        add_permission("Timesheet", role.name)
+        user.add_roles(role.name)
+        frappe.get_doc(
+            {
+                "doctype": "User Permission",
+                "user": user.name,
+                "allow": "Project",
+                "for_value": project.name,
+                "apply_to_all_doctypes": 0,
+                "applicable_for": "Timesheet",
+            }
+        ).insert()
+        frappe.clear_cache(user=user.name)
+        frappe.set_user(user.name)
+        self.assertTrue(
+            all(
+                frappe.has_permission("Timesheet", "read", doc=timesheet.name)
+                for timesheet in timesheets
+            )
+        )
+
+        total = frappe.db.count("Timesheet")
+        with (
+            patch.object(frappe.db, "sql", wraps=frappe.db.sql) as execute,
+            patch.object(
+                frappe, "has_permission", wraps=frappe.has_permission
+            ) as authorize,
+        ):
+            api.require_document_reads("Timesheet", total)
+
+        queries = [str(call.args[0]) for call in execute.call_args_list if call.args]
+        self.assertEqual(sum("`tabTimesheet`" in query for query in queries), 2)
+        self.assertEqual(sum("`tabTimesheet Detail`" in query for query in queries), 1)
+        self.assertEqual(authorize.call_count, total)
+        for call in authorize.call_args_list:
+            document = call.kwargs["doc"]
+            self.assertTrue(call.kwargs["ignore_share_permissions"])
+            self.assertEqual(document.time_logs[0].project, project.name)
+
+    def timesheet(self, project, day):
+        start = datetime.combine(day, time(9))
+        return frappe.get_doc(
+            {
+                "doctype": "Timesheet",
+                "company": self.company.name,
+                "time_logs": [
+                    {
+                        "project": project,
+                        "from_time": start,
+                        "to_time": start + timedelta(hours=1),
+                    }
+                ],
+            }
+        ).insert()
 
     def finance_user(self):
         return frappe.get_doc(

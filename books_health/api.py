@@ -11,10 +11,12 @@ import re
 import sys
 
 import frappe
+from frappe.model.document import Document, get_controller
 
 from books_health import checks
 
 READ_ROLES = ("Accounts Manager", "Accounts User", "System Manager")
+DOCUMENT_READ_BATCH_SIZE = 200
 SOURCE_DOCTYPES = (
     "Company",
     "Customer",
@@ -205,22 +207,76 @@ def deny_source_records():
     )
 
 
+def load_document_batch(doctype, names, child_tables):
+    parents = {
+        row.name: row
+        for row in frappe.db.get_values(
+            doctype, {"name": ["in", names]}, "*", as_dict=True, order_by=None
+        )
+    }
+    if parents.keys() != set(names):
+        deny_source_records()
+
+    for field in child_tables:
+        for row in parents.values():
+            row[field.fieldname] = []
+        children = frappe.db.get_values(
+            field.options,
+            {
+                "parent": ["in", names],
+                "parenttype": doctype,
+                "parentfield": field.fieldname,
+            },
+            "*",
+            as_dict=True,
+            order_by="idx asc",
+        )
+        for child in children:
+            if child.parent not in parents:
+                deny_source_records()
+            parents[child.parent][field.fieldname].append(child)
+
+    for name in names:
+        yield frappe.get_doc({**parents[name], "doctype": doctype})
+
+
 def require_document_reads(doctype, total):
     names = frappe.get_all(doctype, pluck="name")
     if len(names) != total:
         deny_source_records()
+    if not names:
+        return
+
+    meta = frappe.get_meta(doctype)
+    controller = get_controller(doctype)
+    child_tables = meta.get_table_fields()
+    # Leave custom loading and virtual tables to the framework.
+    use_batch = (
+        not (meta.issingle or meta.get("is_virtual"))
+        and controller.__init__ is Document.__init__
+        and controller.load_from_db is Document.load_from_db
+        and controller._get_table_fields is Document._get_table_fields
+        and not hasattr(controller, "__setup__")
+        and not any(
+            frappe.get_meta(field.options).get("is_virtual") for field in child_tables
+        )
+    )
     try:
-        if all(
-            frappe.has_permission(
-                doctype, "read", doc=name, ignore_share_permissions=True
+        for start in range(0, len(names), DOCUMENT_READ_BATCH_SIZE):
+            batch = names[start : start + DOCUMENT_READ_BATCH_SIZE]
+            docs = (
+                load_document_batch(doctype, batch, child_tables)
+                if use_batch
+                else (frappe.get_doc(doctype, name) for name in batch)
             )
-            for name in names
-        ):
-            return
+            for doc in docs:
+                if not frappe.has_permission(
+                    doctype, "read", doc=doc, ignore_share_permissions=True
+                ):
+                    deny_source_records()
     except frappe.DoesNotExistError:
         # A missing document cannot be authorized.
-        pass
-    deny_source_records()
+        deny_source_records()
 
 
 def integer_argument(value, name, minimum, maximum):
