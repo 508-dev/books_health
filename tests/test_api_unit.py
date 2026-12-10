@@ -38,6 +38,14 @@ class DoesNotExistError(Exception):
     pass
 
 
+class Document:
+    def load_from_db(self):
+        pass
+
+    def _get_table_fields(self):
+        pass
+
+
 class TestHealthAPI(unittest.TestCase):
     def setUp(self):
         frappe = ModuleType("frappe")
@@ -67,7 +75,10 @@ class TestHealthAPI(unittest.TestCase):
 
         def get_meta(doctype):
             if doctype not in self.metadata:
-                meta = SimpleNamespace(fields=[])
+                meta = Row(fields=[], issingle=False)
+                meta.get_table_fields = lambda: [
+                    field for field in meta.fields if field.fieldtype == "Table"
+                ]
                 meta.has_field = lambda field: True
                 meta.get_fieldnames_with_value = lambda **kwargs: [
                     field.fieldname
@@ -81,10 +92,19 @@ class TestHealthAPI(unittest.TestCase):
                 self.metadata[doctype] = meta
             return self.metadata[doctype]
 
+        frappe.get_doc = MagicMock(side_effect=Row)
         frappe.get_meta = MagicMock(side_effect=get_meta)
         frappe.get_hooks = MagicMock(return_value={})
         frappe.db = SimpleNamespace(
-            count=MagicMock(return_value=2), exists=MagicMock(return_value=False)
+            count=MagicMock(return_value=2),
+            exists=MagicMock(return_value=False),
+            get_values=MagicMock(
+                side_effect=lambda _doctype, filters, *_args, **_kwargs: (
+                    [Row(name=name) for name in filters["name"][1]]
+                    if "name" in filters
+                    else []
+                ),
+            ),
         )
         frappe.log_error = MagicMock()
         frappe.sendmail = MagicMock()
@@ -116,6 +136,9 @@ class TestHealthAPI(unittest.TestCase):
             round(float(value or 0), precision) if precision else float(value or 0)
         )
         utils.now_datetime = lambda: datetime(2026, 11, 13, 7, 0)
+        document = ModuleType("frappe.model.document")
+        document.Document = Document
+        document.get_controller = MagicMock(return_value=Document)
         package = ModuleType("books_health")
         package.__path__ = [str(ROOT / "books_health")]
         self.modules = patch.dict(
@@ -123,6 +146,8 @@ class TestHealthAPI(unittest.TestCase):
             {
                 "frappe": frappe,
                 "frappe.utils": utils,
+                "frappe.model": ModuleType("frappe.model"),
+                "frappe.model.document": document,
                 "books_health": package,
             },
         )
@@ -207,25 +232,84 @@ class TestHealthAPI(unittest.TestCase):
     def test_scoped_timesheet_document_denial_overrides_a_matching_list_count(self):
         self.permission_scopes = ["Timesheet"]
         self.frappe.has_permission.side_effect = (
-            lambda _doctype, _permission, *, doc=None, **_: doc != "Timesheet-2"
+            lambda _doctype, _permission, *, doc=None, **_: (
+                not doc or doc.name != "Timesheet-2"
+            )
         )
 
         self.assert_error("forbidden", PermissionError)
 
         self.frappe.has_permission.assert_any_call(
-            "Timesheet", "read", doc="Timesheet-2", ignore_share_permissions=True
+            "Timesheet",
+            "read",
+            doc=Row(doctype="Timesheet", name="Timesheet-2"),
+            ignore_share_permissions=True,
         )
 
     def test_scoped_timesheet_with_missing_source_record_fails_closed(self):
         self.permission_scopes = ["Timesheet"]
 
-        def check_permission(doctype, permission, *, doc=None, **kwargs):
-            if doc == "Timesheet-2":
-                raise DoesNotExistError
-            return True
-
-        self.frappe.has_permission.side_effect = check_permission
+        self.frappe.db.get_values.side_effect = None
+        self.frappe.db.get_values.return_value = [Row(name="Timesheet-1")]
         self.assert_error("forbidden", PermissionError)
+        self.frappe.get_doc.assert_not_called()
+
+    def test_scoped_timesheet_checks_each_document_across_batches(self):
+        self.permission_scopes = ["Timesheet"]
+        timesheet = self.frappe.get_meta("Timesheet")
+        timesheet.fields = [
+            Row(
+                fieldname="time_logs",
+                fieldtype="Table",
+                options="Timesheet Detail",
+                permlevel=0,
+            )
+        ]
+
+        def get_values(doctype, filters, *args, **kwargs):
+            if doctype == "Timesheet":
+                return [Row(name=name) for name in filters["name"][1]]
+            self.assertEqual(filters["parenttype"], "Timesheet")
+            self.assertEqual(filters["parentfield"], "time_logs")
+            return [Row(parent=name, project="P1") for name in filters["parent"][1]]
+
+        self.frappe.db.get_values.side_effect = get_values
+        with patch.object(self.api, "DOCUMENT_READ_BATCH_SIZE", 1):
+            self.api.get_books_health("Co")
+
+        self.assertEqual(self.frappe.db.get_values.call_count, 4)
+        documents = [
+            call.kwargs["doc"]
+            for call in self.frappe.has_permission.call_args_list
+            if "doc" in call.kwargs
+        ]
+        self.assertEqual(
+            [doc.name for doc in documents], ["Timesheet-1", "Timesheet-2"]
+        )
+        for doc in documents:
+            self.assertEqual(doc.time_logs, [Row(parent=doc.name, project="P1")])
+
+    def test_custom_document_loader_keeps_native_loading(self):
+        self.permission_scopes = ["Timesheet"]
+
+        class CustomDocument(Document):
+            def load_from_db(self):
+                pass
+
+        self.frappe.get_doc.side_effect = lambda doctype, name: Row(
+            doctype=doctype, name=name
+        )
+        with patch.object(self.api, "get_controller", return_value=CustomDocument):
+            self.api.get_books_health("Co")
+
+        self.frappe.db.get_values.assert_not_called()
+        self.frappe.get_doc.assert_any_call("Timesheet", "Timesheet-2")
+        self.frappe.has_permission.assert_any_call(
+            "Timesheet",
+            "read",
+            doc=Row(doctype="Timesheet", name="Timesheet-2"),
+            ignore_share_permissions=True,
+        )
 
     def test_source_record_hooks_cannot_be_bypassed_by_equal_counts(self):
         self.frappe.get_hooks.return_value = {"Sales Invoice": ["custom.permission"]}
