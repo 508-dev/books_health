@@ -467,19 +467,30 @@ class TestSyntheticHealthAPI(unittest.TestCase):
             )
         )
 
-        total = frappe.db.count("Timesheet")
+        fixture_names = [timesheet.name for timesheet in timesheets]
+        get_all = frappe.get_all
+
+        def get_fixture_timesheets(doctype, *args, **kwargs):
+            if doctype == "Timesheet" and kwargs.get("pluck") == "name":
+                kwargs["filters"] = {"name": ["in", fixture_names]}
+            return get_all(doctype, *args, **kwargs)
+
         with (
+            patch.object(frappe, "get_all", side_effect=get_fixture_timesheets),
             patch.object(frappe.db, "sql", wraps=frappe.db.sql) as execute,
             patch.object(
                 frappe, "has_permission", wraps=frappe.has_permission
             ) as authorize,
         ):
-            api.require_document_reads("Timesheet", total)
+            api.require_document_reads("Timesheet", len(fixture_names))
 
         queries = [str(call.args[0]) for call in execute.call_args_list if call.args]
         self.assertEqual(sum("`tabTimesheet`" in query for query in queries), 2)
         self.assertEqual(sum("`tabTimesheet Detail`" in query for query in queries), 1)
-        self.assertEqual(authorize.call_count, total)
+        self.assertCountEqual(
+            [call.kwargs["doc"].name for call in authorize.call_args_list],
+            fixture_names,
+        )
         for call in authorize.call_args_list:
             document = call.kwargs["doc"]
             self.assertTrue(call.kwargs["ignore_share_permissions"])
